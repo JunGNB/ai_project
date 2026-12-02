@@ -230,9 +230,11 @@ def check_defaults():
     quick = open(os.path.join(DOCS, "guides", "30-quickstart.md"), encoding="utf-8").read()
     method = open(METHOD, encoding="utf-8").read()
     contract = open(CONTRACT, encoding="utf-8").read()
+    arch = open(os.path.join(DOCS, "design", "20-architecture.md"), encoding="utf-8").read()
     # 只查 current 文档；records/ 是历史，豁免
     current = {"README.md": readme, "guides/30-quickstart.md": quick,
-               "spec/10-methodology.md": method, "design/21-output-contract.md": contract}
+               "spec/10-methodology.md": method, "design/21-output-contract.md": contract,
+               "design/20-architecture.md": arch}
 
     def must(needles, where, desc):
         """needles 可以是一种写法，也可以是几种等价写法（任一命中即算有）。"""
@@ -268,6 +270,9 @@ def check_defaults():
     must_not(r"256 MB", ["README.md", "guides/30-quickstart.md"], "带宽缓冲区 256 MB")
     must_not(r"2048/4096/6144", ["README.md", "guides/30-quickstart.md", "design/21-output-contract.md"], "旧探针形状 2048/4096/6144")
     must_not(r"每轮取最优", ["README.md", "guides/30-quickstart.md"], "轮间取最优")
+    # --advanced 组的采样数也已统一为 15；"9 次" 只允许出现在讲历史的行
+    must_not(r"9 次(采样|最快|排序)", ["design/21-output-contract.md", "design/20-architecture.md", "spec/10-methodology.md"], "每轮 9 次采样")
+    must_not(r"N=9|默认 9", ["design/20-architecture.md", "guides/30-quickstart.md"], "advanced 组默认 9 次")
     return issues
 
 

@@ -43,7 +43,7 @@ CLI 参数 → Options →（默认 framework + bandwidth；--advanced 补 compu
 | 方法 | 作用 |
 |---|---|
 | `timeThreads(...)` / `timeGroups(...)` | 一次或 `reps` 次派发，返回 GPU 侧墙钟（`cb.gpuEndTime − cb.gpuStartTime`，带 status/error 检查） |
-| `sample(_:body:)` | 预热 1 次丢弃后连续采样 N 次，返回原始秒数数组。**带宽默认 N=15**（`BandwidthBench.defaultSamples`），`--advanced` 的 compute/gemm 组默认 N=9 |
+| `sample(_:body:)` | 预热 1 次丢弃后连续采样 N 次，返回原始秒数数组。**全仓库统一 N=15**（`GPU.defaultSampleCount`，带宽 / 算力探针 / `--advanced` 硬件表征共用，v3.1 起原 9） |
 | `BandwidthStat.make(...)` | 把合并后的样本排序 → `min`=峰值、中位=头条、10% 截尾极差=`spread_pct` |
 | `mergeFrameworkRounds` / `mergeFrameworkShapes` | 算力探针多轮样本逐 (dtype,gs,size) 合并，口径与 `framework_probe.py` 一致（跨形状取中位、截尾极差取各形状最大） |
 | 校准步骤 | 先跑 1 次估算单次耗时，再决定 `reps` 使批处理落在 20~120 ms（带宽目标 0.08 s） |

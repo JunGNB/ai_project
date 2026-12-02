@@ -728,9 +728,14 @@ final class GPU {
         return try gpuSeconds(cb)
     }
 
-    /// 预热一次丢弃，再采样 9 次，返回全部原始耗时（秒）。
+    /// 全仓库统一的每轮采样数（带宽 / 算力探针 / --advanced 硬件表征共用，v3.1 起 15，原 9）。
+    /// 改这个数 = 改口径：必须同步 docs/spec/10-methodology.md §6、docs/design/20-architecture.md §3、
+    /// docs/design/21-output-contract.md 的 sampling 行与 compute[].samples 行（AGENT.md §2 规则 4）。
+    static let defaultSampleCount = 15
+
+    /// 预热一次丢弃，再采样 count 次（默认 GPU.defaultSampleCount），返回全部原始耗时（秒）。
     /// 保留原始样本是为了让下游能自己算中位数/CV，而不是只拿到一个 min。
-    func sample(_ count: Int = 9, _ body: () throws -> Double) rethrows -> [Double] {
+    func sample(_ count: Int = GPU.defaultSampleCount, _ body: () throws -> Double) rethrows -> [Double] {
         _ = try body()                      // 预热：首次派发有页错误/时钟爬升，必须丢弃
         var out: [Double] = []
         out.reserveCapacity(count)
@@ -891,7 +896,7 @@ struct ComputeBench {
         }
         let single = try measure(iters, reps: 1)
         let reps = max(1, min(16, Int((0.08 / single).rounded())))
-        let samples = try gpu.sample(9) { try measure(iters, reps: reps) }
+        let samples = try gpu.sample() { try measure(iters, reps: reps) }
         let sorted = samples.sorted()
         let best = sorted.first ?? single
         let median = sorted[sorted.count / 2]
@@ -1003,7 +1008,7 @@ struct GemmBench {
         let single = try gpu.timeGroups(pso, buffers: buffers, groups: groups,
                                         threadgroup: (16, 16), reps: 1)
         let reps = max(1, min(8, Int((0.08 / single).rounded())))
-        let samples = try gpu.sample(9) {
+        let samples = try gpu.sample() {
             try gpu.timeGroups(pso, buffers: buffers, groups: groups,
                                threadgroup: (16, 16), reps: reps)
         }
@@ -1098,7 +1103,7 @@ struct QuantGemmBench {
         let single = try gpu.timeGroups(pso, buffers: buffers, groups: groups,
                                         threadgroup: (128, 1), reps: 1)
         let reps = max(1, min(8, Int((0.08 / single).rounded())))
-        let samples = try gpu.sample(9) {
+        let samples = try gpu.sample() {
             try gpu.timeGroups(pso, buffers: buffers, groups: groups,
                                threadgroup: (128, 1), reps: reps)
         }
@@ -1173,7 +1178,7 @@ struct LibGemmBench {
         }
         let single = try measure(1)
         let reps = max(1, min(8, Int((0.08 / single).rounded())))
-        let samples = try gpu.sample(9) { try measure(reps) }
+        let samples = try gpu.sample() { try measure(reps) }
         let sorted = samples.sorted()
         let best = sorted.first ?? single
         let median = sorted[sorted.count / 2]
@@ -1233,7 +1238,7 @@ struct LibGemmBench {
         }
         let single = try measure(1)
         let reps = max(1, min(8, Int((0.08 / single).rounded())))
-        let samples = try gpu.sample(9) { try measure(reps) }
+        let samples = try gpu.sample() { try measure(reps) }
         let sorted = samples.sorted()
         let best = sorted.first ?? single
         let median = sorted[sorted.count / 2]
@@ -1296,7 +1301,7 @@ struct StreamBench {
         }
         let single = try measure(1)
         let reps = max(1, min(16, Int((0.08 / single).rounded())))
-        let samples = try gpu.sample(9) { try measure(reps) }
+        let samples = try gpu.sample() { try measure(reps) }
         let sorted = samples.sorted()
         let best = sorted.first ?? single
         let median = sorted[sorted.count / 2]
@@ -1452,7 +1457,8 @@ struct BandwidthBench {
 
     /// 每个带宽指标在一个 command buffer 内重复 reps 次，默认采 15 个样本（1 次预热丢弃）。
     /// 15 个样本足够让中位数不受偶发后台干扰影响，极差又能反映抖动程度。
-    static let defaultSamples = 15
+    /// 带宽每轮采样数：与 GPU.defaultSampleCount 统一，不单独维护。
+    static let defaultSamples = GPU.defaultSampleCount
 
     func run(sizeMB: Int, threads: Int = BandwidthBench.defaultThreads,
              sampleCount: Int = BandwidthBench.defaultSamples) throws -> [BandwidthMetric] {

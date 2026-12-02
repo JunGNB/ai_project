@@ -49,7 +49,7 @@ bandwidth_saturation? : primary_threads, alt_threads, read_gain_pct, write_gain_
 | `schema` | `macgpu/v2`。改字段语义、改计数口径才升 schema（major）；新增兼容字段走 minor（只升 `version`，schema 保持不变，见 §4 版本史 v2.1~v2.6 先例） |
 | `version` | 工具版本，语义化版本号（当前 `3.1.0`） |
 | `runs` | `--repeat` 的轮数（默认 3）；v3.1 起带宽/算力各轮样本**合并后取中位**，不再轮间取最优 |
-| `sampling` | 采样口径：`rounds`、`samples_per_metric=15`、`value_estimator=median_of_merged_samples`、`median_estimator=median` |
+| `sampling` | 采样口径：`rounds`、`samples_per_metric=15`（全仓库统一，含 `--advanced` 组）、`value_estimator=median_of_merged_samples`、`median_estimator=median` |
 | `host.chip/model/macOS/os_build/arch/memory_gb` | 机器信息；`os_build` 决定 Metal 运行时编译器的版本 |
 | `host.uptime_hours/load_avg_1m` | 测试时环境；`load_avg_1m` 用于判断读数可信度 |
 | `host.thermal_state` | `nominal/fair/serious/critical/unknown`（`ProcessInfo.thermalState`） |
@@ -59,10 +59,10 @@ bandwidth_saturation? : primary_threads, alt_threads, read_gain_pct, write_gain_
 | `tool.git_sha/git_dirty` | 代码版本；不同 commit 的数字不保证可比 |
 | `selfcheck.passed/skipped/checks[]` | 每次 `run` 内嵌的数值自检结果；`passed=false` 时不要采用本次数据 |
 | `compute[].path` | `mma`（矩阵指令）/ `fma`（着色器 ALU），是区分通路的关键字段 |
-| `compute[].value` / `value_median` | 峰值（`--advanced` 硬件表征组 9 次最快）/ 中位数（9 次排序取中）；默认路径不产出 `compute[]`；**跨设备比较用 `value_median`** |
+| `compute[].value` / `value_median` | 峰值（`--advanced` 硬件表征组 15 次最快）/ 中位数（15 次排序取中，`sorted(samples)[7]`）；默认路径不产出 `compute[]`；**跨设备比较用 `value_median`** |
 | `compute[].macs_per_sec` | 每秒乘加数，跨精度比较用这个（也有 `_median` 版本） |
 | `compute[].units/unit_threads/macs_per_iteration/total_macs` | 复算口径：`MACs = units × iterations × macs_per_iter × reps`；`total_macs` 已算好，可直接核对 `value × seconds` |
-| `compute[].samples` | 9 次采样的原始秒数（仅 `--advanced`）；`min(samples) == seconds`，`sorted(samples)[4] == seconds_median` |
+| `compute[].samples` | 15 次采样的原始秒数（仅 `--advanced`，与带宽/探针统一 `GPU.defaultSampleCount`）；`min(samples) == seconds`，`sorted(samples)[7] == seconds_median` |
 | `gemm[].tflops` / `tflops_median` | 峰值 / 中位数；`unit` 区分 TFLOPS / TOPS |
 | `quant_gemm[]` | weight-only 量化 GEMM 的**手写 simdgroup 实现**（`gemm_q4`/`gemm_q8`）：`dtype`=`q4`/`q8`，`bits`=4/8，`group_size`=沿 K 的 affine 分组（32/64/128），`activation`=`fp16`，`path`=`mma`。int4/int8 权重 × fp16 激活，kernel 内反量化喂 `simdgroup_matrix`。**M5/M6 上碰不到 NAX，是保守下界**；真实 NAX 量化通路看 `lib_gemm` 的 q4/q8（MPS weight-only，默认即测）或 `framework_gemm`（MLX） |
 | `quant_gemm[].tflops` / `tflops_median` | 峰值 / 中位数，`unit` 恒为 `TFLOPS`（按 fp16 矩阵 MAC 计数 `2N³`，即 fp16 矩阵达成率，**不是** TOPS）；与 `gemm[]` 的整型 ALU GEMM 是两种负载，不可混比 |
