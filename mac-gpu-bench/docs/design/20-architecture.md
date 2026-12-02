@@ -23,12 +23,18 @@ MSL 在进程内编译，改内核不用重启工具链。
 
 ```
 CLI 参数 → Options →（默认 framework + bandwidth；--advanced 补 compute / gemm / quant / lib / stream 硬件表征；--mode sustained 另跑持续负载）
-   → 每组基准返回 Metric 结构体（默认 framework 测试调 framework_probe.py 填 framework_gemm；--advanced 补硬件表征）
-   → makeRecommended 收敛单一推荐值 → BenchResult（Codable）→ output/results/<时间戳>/result.json（+ latest 软链接）
-   → report.py 渲染 Markdown / mcp_server.py 直接返回 JSON
+    → 外层 for round in 0..<repeat（默认 3 轮）：
+         每轮 bandwidth（15 样本，样本按每 rep 秒数归一化后累积）
+         每轮 framework_probe.py（15 次，逐形状秒数样本累积）
+    → 轮次合并：preemptedRounds 剔除整体慢 >30% 的算力轮 → 全部样本合并取中位（BandwidthStat.make / mergeFrameworkRounds）
+    → makeRecommended 收敛单一推荐值 → BenchResult（Codable）→ output/results/<时间戳>/result.json（+ latest 软链接）
+    → report.py 渲染 Markdown / mcp_server.py 直接返回 JSON
 ```
 
 `result.json` 是唯一的产品契约：报告和 MCP 都只读它，不再回查进程状态。
+
+**头条口径 = 全部轮次样本合并后的中位数**，不是「每轮取最优再取最优」。合并时带宽样本必须先除以该轮的
+`reps`（每轮按 0.08 s 目标自适应的 `reps` 可能不同，21 vs 23），否则头条会被错误口径抬高。
 
 ## 3. 计时器（GPU 类）
 
@@ -36,11 +42,17 @@ CLI 参数 → Options →（默认 framework + bandwidth；--advanced 补 compu
 
 | 方法 | 作用 |
 |---|---|
-| `timeThreads(...)` / `timeGroups(...)` | 一次或 `reps` 次派发，返回 GPU 侧墙钟 |
-| `sample(_:body:)` | 预热 1 次丢弃后连续采样 9 次，返回原始秒数数组；各基准取 `min`=峰值、中位=稳定值 |
-| 校准步骤 | 先跑 1 次估算单次耗时，再决定 `reps` 使批处理落在 20~120 ms |
+| `timeThreads(...)` / `timeGroups(...)` | 一次或 `reps` 次派发，返回 GPU 侧墙钟（`cb.gpuEndTime − cb.gpuStartTime`，带 status/error 检查） |
+| `sample(_:body:)` | 预热 1 次丢弃后连续采样 N 次，返回原始秒数数组。**带宽默认 N=15**（`BandwidthBench.defaultSamples`），`--advanced` 的 compute/gemm 组默认 N=9 |
+| `BandwidthStat.make(...)` | 把合并后的样本排序 → `min`=峰值、中位=头条、10% 截尾极差=`spread_pct` |
+| `mergeFrameworkRounds` / `mergeFrameworkShapes` | 算力探针多轮样本逐 (dtype,gs,size) 合并，口径与 `framework_probe.py` 一致（跨形状取中位、截尾极差取各形状最大） |
+| 校准步骤 | 先跑 1 次估算单次耗时，再决定 `reps` 使批处理落在 20~120 ms（带宽目标 0.08 s） |
 
 校准避免了两类误差：派发太短被固定开销淹没，太长被热降频和后台任务污染。
+
+**轮次抢占检测**（`preemptedRounds`）：对每轮算力求所有形状 `log(中位秒数)` 的均值作为「轮次代价」，
+若某轮比最快轮高 >30%（`log(1.3)`），判定 GPU 被其他进程分时（指纹：算力减半、带宽正常、热状态 nominal），
+整轮剔除不参与合并，并在输出里打印 `⚠ 第 N 轮算力被后台抢占`。全部轮次都慢时不剔除（那是真实降频）。
 
 ## 4. 内核组织与防优化
 
@@ -81,6 +93,10 @@ MSL 内核按用途分组，命名前缀即语义（完整清单见 spec §3 指
 ## 6. 已知取舍
 
 - 只测 GPU，不测 Neural Engine（ANE 不经 Metal 暴露）；M5 起 GPU 核内神经加速器（NAX）经 MPS/MLX 间接测到。
-- 短时峰值（compute/gemm）单次约几秒，不触发热降频；**持续负载与热节流用 `--mode sustained`**
+- 短时峰值（compute/gemm）单次约几秒，不触发热降频；默认路径是 **peak 口径**（3 轮 × 15 样本合并中位），
+  回答「这颗芯片能跑多快」。**持续负载与热节流用 `--mode sustained`**
   （`sustained[]` 记录逐批吞吐的 peak/sustained/min、`drop_pct` 与起止热状态）。
+- 默认形状选 3072/4096/5120 而非更大的 6144+：4096 是三者中最稳的（fp16 截尾极差 5~6%），5120 已在功耗墙边缘
+  （fp16 p90 偏慢但中位仍稳），6144+ 会明显降频、让推荐值随热状态漂 10%。
+- 带宽缓冲区默认 512 MB（而非 256 MB）：减少 TLB/页表压力对有效带宽的低估，同时仍远超 SLC、DRAM 受限。
 - 参考 GEMM 不追求极致性能，用来展示「普通内核 vs 峰值」的差距；真实框架达成率看 `lib_gemm`/`framework_gemm`。

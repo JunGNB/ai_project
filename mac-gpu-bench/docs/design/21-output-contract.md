@@ -59,20 +59,23 @@ bandwidth_saturation? : primary_threads, alt_threads, read_gain_pct, write_gain_
 | `tool.git_sha/git_dirty` | 代码版本；不同 commit 的数字不保证可比 |
 | `selfcheck.passed/skipped/checks[]` | 每次 `run` 内嵌的数值自检结果；`passed=false` 时不要采用本次数据 |
 | `compute[].path` | `mma`（矩阵指令）/ `fma`（着色器 ALU），是区分通路的关键字段 |
-| `compute[].value` / `value_median` | 峰值（9 次最快）/ 中位数（9 次排序取中）；**跨设备比较用 `value_median`** |
+| `compute[].value` / `value_median` | 峰值（`--advanced` 硬件表征组 9 次最快）/ 中位数（9 次排序取中）；默认路径不产出 `compute[]`；**跨设备比较用 `value_median`** |
 | `compute[].macs_per_sec` | 每秒乘加数，跨精度比较用这个（也有 `_median` 版本） |
 | `compute[].units/unit_threads/macs_per_iteration/total_macs` | 复算口径：`MACs = units × iterations × macs_per_iter × reps`；`total_macs` 已算好，可直接核对 `value × seconds` |
-| `compute[].samples` | 9 次采样的原始秒数；`min(samples) == seconds`，`sorted(samples)[4] == seconds_median` |
+| `compute[].samples` | 9 次采样的原始秒数（仅 `--advanced`）；`min(samples) == seconds`，`sorted(samples)[4] == seconds_median` |
 | `gemm[].tflops` / `tflops_median` | 峰值 / 中位数；`unit` 区分 TFLOPS / TOPS |
 | `quant_gemm[]` | weight-only 量化 GEMM 的**手写 simdgroup 实现**（`gemm_q4`/`gemm_q8`）：`dtype`=`q4`/`q8`，`bits`=4/8，`group_size`=沿 K 的 affine 分组（32/64/128），`activation`=`fp16`，`path`=`mma`。int4/int8 权重 × fp16 激活，kernel 内反量化喂 `simdgroup_matrix`。**M5/M6 上碰不到 NAX，是保守下界**；真实 NAX 量化通路看 `lib_gemm` 的 q4/q8（MPS weight-only，默认即测）或 `framework_gemm`（MLX） |
 | `quant_gemm[].tflops` / `tflops_median` | 峰值 / 中位数，`unit` 恒为 `TFLOPS`（按 fp16 矩阵 MAC 计数 `2N³`，即 fp16 矩阵达成率，**不是** TOPS）；与 `gemm[]` 的整型 ALU GEMM 是两种负载，不可混比 |
 | `lib_gemm[]` | 库路径 GEMM：`library`=`MPS`（`MetalPerformanceShaders.MPSMatrixMultiplication`），`dtype`=`fp32`/`fp16`/`q4`/`q8`，计数 `2N³`，`unit`=`TFLOPS`。`q4`/`q8` 是 **weight-only 量化 GEMM 库路径**：int4/int8 权重 kernel 内反量化（`scale*q+bias`）→fp16 稠密 B→MPS（走 M5/M6 NAX），`bits`=4/8、`group_size`=32/64/128，计时含反量化——**`--advanced` 的 `lib` 测试产出（无 MLX 时亦作默认回退）**，是真实 w4A16/w8A16 prefill 的 MPS 实测值。`fp32`/`fp16` 无 `bits`/`group_size`。回答「真实框架矩阵乘达成率」；`MPSSupportsMTLDevice` 为假时该项不产出 |
 | `stream[]` | 流式逐元素/归约算子（带宽受限）：`op`=`exp`/`recip`/`cast`/`reduce`，`dtype`=`fp16`（cast 输出 fp32），`elements`=元素数，`bytes_per_rep`=每轮有效字节（exp/recip 4 B、cast 6 B、reduce 2 B/元素），`gbps`/`gbps_median`/`gbps_min`=吞吐峰值/中位/最差。对应 softmax/layernorm/激活/cast 的非 GEMM roofline |
 | `sustained[]` | 持续负载（`--mode sustained`）：`workload`=fp16_mma/gemm_fp16，`duration_s`=持续秒数，`tflops_peak`/`tflops_sustained`/`tflops_min`=逐批吞吐的最快/中位/最慢，`drop_pct=(peak−sustained)/peak×100`，`thermal_start`/`thermal_end`=起止热状态，`batches`=批次数。测「持续输出能力」，与短时峰值不同口径，不可混比；peak 模式时为 `[]` |
-| `framework_gemm[]`（可选） | 框架/NAX 实测矩阵乘（`tools/framework_probe.py`，MLX）：`library`=`MLX`、`path`=`nax`，`dtype`=`fp16`/`bf16`（稠密 `mx.matmul`，`bits`=0/`group_size`=0）或 `q4`/`q8`（weight-only `mx.quantized_matmul`，`bits`=4/8、`group_size`=64 代表），计数 `2N³`，`unit`=`TFLOPS`，`tflops_median`=推荐值，`sizes`=多形状扫描列表（默认 2048/4096/6144，每类型跨形状取中位，一个数）。**真实推理通路（走 M5/M6 神经加速器），默认 `framework` 测试即产出，★ prefill 推荐据此**；与 `compute`/`quant_gemm` 的 simdgroup 微基准（碰不到 NAX，保守）区分。无 MLX 时整个字段缺省、推荐自动回退 MPS/微基准 |
+| `framework_gemm[]`（可选） | 框架/NAX 实测矩阵乘（`tools/framework_probe.py`，MLX）：`library`=`MLX`、`path`=`nax`，`dtype`=`fp16`/`bf16`（稠密 `mx.matmul`，`bits`=0/`group_size`=0）或 `q4`/`q8`（weight-only `mx.quantized_matmul`，`bits`=4/8、`group_size`=64 代表），计数 `2N³`，`unit`=`TFLOPS`，`tflops_median`=推荐值，`sizes`=多形状扫描列表（默认 **3072/4096/5120**，每类型跨形状取中位，一个数），`spread_pct`=各形状 10% 截尾极差的最大值。**真实推理通路（走 M5/M6 神经加速器），默认 `framework` 测试即产出，★ prefill 推荐据此**；与 `compute`/`quant_gemm` 的 simdgroup 微基准（碰不到 NAX，保守）区分。无 MLX 时整个字段缺省、推荐自动回退 MPS/微基准 |
 | `recommended`（可选） | **单一推荐值（跨所有 Mac 通用）**：`prefill_tflops`/`prefill_macs`=推荐 prefill 算力（中位），`prefill_source`=`framework_mlx`/`mps`/`micro_simdgroup`（回退链 framework→MPS→微基准，任何机器至少有一个），`prefill_dtype`；`prefill_q4_tflops`/`prefill_q8_tflops`=量化模型 prefill（W4A16/W8A16，回退链 framework_gemm→`lib_gemm` MPS weight-only，**默认即有实测**）；`decode_gbps`=GPU 读带宽中位、`decode_source`=`gpu_read`；`note`=用法说明。用户跨设备对比/预测模型只用这两个数（prefill 算力 + decode 带宽），其余字段是各种规范测试方法的完整数据 |
 | `bandwidth[].gbps` / `gbps_median` | 峰值 / 中位数 |
-| `bandwidth[].gbps_min` / `gbps_max` | 9 次采样中的最差 / 最好；按定义 `gbps == gbps_max`（冗余字段，保留兼容旧结果） |
+| `bandwidth[].gbps_min` / `gbps_max` | 全部轮次合并样本中的最差 / 最好；按定义 `gbps == gbps_max`（冗余字段，保留兼容旧结果） |
+| `bandwidth[].spread_pct` | 10% 截尾极差 `(p90 − p10) / 中位`，v3.1 新增；≤5% 稳定、5~10% 可接受、>10% 后台有干扰 |
+| `framework_gemm[].spread_pct` | 同上口径，取各形状最大值 |
+| `framework_gemm_detail[]`（可选） | 逐 (dtype, group_size, size) 合并明细，45 个原始样本，用于定位是哪个形状在抖 |
 | `bandwidth[].bytes_per_rep` / `threads` | 每轮搬运字节数、派发线程数（自动调优，起点 262,144；可用 `--bw-threads` 强制），用于核对口径与复现 |
 | `bandwidth_saturation`（可选） | 用 2× 线程复测的饱和证据：`read/write/copy_gain_pct` 是"翻倍线程后的中位数增益"，`saturated = max(gain) < 3%`。只用于判断默认线程数是否喂饱这台 GPU，**不改变上报的带宽值** |
 
@@ -113,7 +116,7 @@ bandwidth_saturation? : primary_threads, alt_threads, read_gain_pct, write_gain_
   （v2.1~v2.6 均如此，旧结果仍可解码，新字段缺省为 `[]`/`null`）。
 - **major**：改字段语义、改目录布局、改计数口径——必须同步升 `schema`。
 
-当前：`version = 3.0.0`，`schema = macgpu/v2`。
+当前：`version = 3.1.0`，`schema = macgpu/v2`。
 
 - **v1 → v2.0**：项目更名、产物迁入 `output/`、`compute` 增加 `path` / `label_en` / `method_en`、
   量化算力改为 int8 GEMM。
@@ -147,7 +150,7 @@ bandwidth_saturation? : primary_threads, alt_threads, read_gain_pct, write_gain_
   新增内核 `dequant_q4_f16`/`dequant_q8_f16` 入自检（与 CPU 反量化+矩阵乘参考比对）。新增可选字段不改既有口径，`schema` 仍为 `macgpu/v2`。
 - **v2.6 → v3.0**：**默认测试集改为 `framework,bandwidth`**（MLX/NAX 推理实测 + 带宽），去除 `--framework` 标志
   （framework 默认即跑）；新增 `--advanced`（额外跑 compute/gemm/quant/lib/stream 硬件表征）与 `--shapes`（MLX 多形状扫描）。
-  `framework_gemm[]` 每类型聚合为**一个数**：跨形状（默认 2048/4096/6144）取中位，新增可选 `sizes`（形状列表）、
+  `framework_gemm[]` 每类型聚合为**一个数**：跨形状（v3.0 默认 2048/4096/6144，v3.1 改为 3072/4096/5120）取中位，新增可选 `sizes`（形状列表）、
   `group_size` 默认 64 代表（不再默认扫 32/64/128）。**同一类型默认只产出一个推荐数**（MLX 优先，无 MLX 自动回退 MPS/微基准并标注来源）；
   硬件表征（微基准峰值/MPS/手写 GEMM/整型 ALU/流式）收进 `--advanced`，默认不跑不显示。`recommended` 回退链与字段语义不变。
 - **v3.0 → v3.1**：**默认无参数运行的稳定性改进**（见 `spec/10-methodology.md` §11）。`--repeat 3` 轮间不再「每轮取最优再取最优」：

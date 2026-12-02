@@ -92,7 +92,8 @@ Metal 上有两条完全不同的执行通路，同一颗 GPU 的吞吐差一倍
   ★ prefill(int4/int8) 推荐据此（区别于手写 `gemm_q4`/`gemm_q8` 的 simdgroup 保守下界）。
 - **框架/NAX 实测（`framework_gemm`，可选）**：`tools/framework_probe.py` 用 MLX 直接测真实推理通路——
   fp16/bf16 稠密 `mx.matmul` 与 int4/int8 weight-only `mx.quantized_matmul`（group_size=64 代表），计数 2N³，
-  预热 3 次 + K 次 `mx.synchronize` 计时取中位（推荐）/最小。这个走 M5/M6 神经加速器（NAX），
+  预热 8 次（v3.1 起，原 3 次；首次执行的 kernel 编译会让前几个样本偏慢 ~50%）+ 15 次 `mx.synchronize` 计时取中位（推荐）/最小。
+  这个走 M5/M6 神经加速器（NAX），
   是★ prefill 推荐的实测基数。需机器装 MLX（pip mlx 或 oMLX 自带，脚本自动探测兼容解释器）；
   默认 `framework` 测试即运行，无 MLX 时字段缺省、推荐自动回退 MPS/微基准。Swift 核心仍零第三方链接依赖（探针为外部脚本，自动探测 MLX）。
 
@@ -193,7 +194,7 @@ int8×int8 的整数矩阵乘，而是 **weight-only**：权重 int4/int8、激�
 
 | 参数 | 写入位置 | 不一致的后果 |
 |---|---|---|
-| `bandwidth[].bytes_per_rep`（默认 256 MB） | JSON | 小于 SLC 会测到缓存带宽，M1 上 64 MB 与 256 MB 差 5~10% |
+| `bandwidth[].bytes_per_rep`（默认 **512 MB**） | JSON | 小于 SLC 会测到缓存带宽，M1 上 64 MB 与 256 MB 差 5~10% |
 | `bandwidth[].threads`（默认 262,144） | JSON | 线程不足会测不到峰值；大核数 GPU 需重新验证 |
 | `gemm[].size`（默认 2048） | JSON | 工作集不同，GEMM 达成率不可比 |
 | `runs` / `sampling.samples_per_metric` | JSON | 峰值与中位数混用会引入 +2~4% 偏差 |
@@ -262,7 +263,7 @@ sustained 结果写入 `sustained[]`；它测的是「这台机器能持续输�
 
 - **默认只跑 `framework,bandwidth`**：MLX/NAX 推理算力（fp16/bf16/q4/q8）+ 内存带宽。这是用户实际模型
   （oMLX/mlx-lm 等 MLX 系）走的通路，直接给出**每类型一个推荐数**。`framework_gemm` 跨形状
-  （`--shapes`，默认 2048/4096/6144）取**中位数**（吸收 compute_bench.py 的多形状扫描，但取 median 而非 best，
+  （`--shapes`，默认 **3072/4096/5120**，v3.1 起；原 2048/4096/6144）取**中位数**（吸收 compute_bench.py 的多形状扫描，但取 median 而非 best，
   更稳健），group_size 用 64 代表（不默认扫 32/64/128，避免同类型多个数）。
 - **`--advanced` 补硬件表征**：compute（指令峰值）/gemm（手写 GEMM）/quant（手写 weight-only 量化）/
   lib（MPS 库路径）/stream（流式算子）。这些是研究/手写内核参考，默认不跑不显示；同一 dtype 在 advanced 里
