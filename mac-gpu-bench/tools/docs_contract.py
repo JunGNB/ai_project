@@ -103,11 +103,14 @@ def check_schema():
         return ["design/21-output-contract.md 缺少 ```schema 字段声明块"]
 
     declared, optional_keys, optional_fields = {}, set(), {}
+    array_keys = set()
     for line in block.group(1).splitlines():
         m = SCHEMA_LINE_RE.match(line.strip())
         if not m:
             continue
         name, _is_list, fields = m.group(1), m.group(2), m.group(3)
+        if _is_list:
+            array_keys.add(name)
         if name.endswith("?"):
             name = name[:-1]
             optional_keys.add(name)
@@ -125,7 +128,7 @@ def check_schema():
     data = json.load(open(LATEST, encoding="utf-8"))
     actual = set(data)
     for name in declared:
-        if name.endswith("[]") or name == "top-level" or name in optional_keys:
+        if name in array_keys or name == "top-level" or name in optional_keys:
             continue
         if name not in actual:
             issues.append(f"契约声明了顶层字段 {name}，但 result.json 里没有")
@@ -138,6 +141,11 @@ def check_schema():
 
     for name, payload in [("compute", data.get("compute") or []),
                           ("gemm", data.get("gemm") or []),
+                          ("quant_gemm", data.get("quant_gemm") or []),
+                          ("lib_gemm", data.get("lib_gemm") or []),
+                          ("stream", data.get("stream") or []),
+                          ("sustained", data.get("sustained") or []),
+                          ("framework_gemm", data.get("framework_gemm") or []),
                           ("bandwidth", data.get("bandwidth") or [])]:
         want = declared.get(name + "[]")
         if want is None or not payload:
@@ -156,7 +164,7 @@ def check_schema():
         want = declared.get(key, set())
         for k in sorted(got - want):
             issues.append(f"{key} 有未声明字段 {k}")
-        for k in sorted(want - got):
+        for k in sorted((want - optional_fields.get(key, set())) - got):
             issues.append(f"{key} 声明了字段 {k}，实际缺失")
     return issues
 

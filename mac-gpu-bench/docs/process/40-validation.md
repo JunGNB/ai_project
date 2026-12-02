@@ -21,9 +21,18 @@
 |---|---|
 | `gemm_i8` / `gemm_i4` 128³ | 与 CPU 整数矩阵乘**完全相等**（误差 0） |
 | `gemm_f32` / `gemm_f16` 128³ | 输入用非二进制精确数（0.0731/0.0419），相对误差 ≤ 2e-3 / 2e-2 |
-| `peak_mma_f32` / `peak_mma_f16` | 累加器**显式清零**后与 CPU 复算的 A·B 比对（相对误差 ≤ 1e-4 / 2e-2） |
-| `peak_f32` / `peak_f16` | 按同样的 FMA 链在 CPU 复算后比对（≤ 1e-4 / 2e-2） |
+| `gemm_bf16` 128³ | 输入先 bf16 舍入，全局尺度归一相对误差 ≤ 5e-2 |
+| `gemm_q4` / `gemm_q8` 128³（gs 32/64/128） | weight-only 量化 GEMM vs CPU 反量化+浮点参考，全局归一 ≤ 5e-2 |
+| `lib_gemm` MPS fp32 / fp16 128³ | vs CPU 浮点参考，相对误差 ≤ 2e-3 / 2e-2 |
+| `lib_gemm` MPS q4 / q8 128³（gs 32/64/128） | 反量化→fp16→MPS vs CPU 反量化+矩阵乘参考，全局归一 ≤ 5e-2 |
+| `stream_exp` / `stream_recip` / `stream_reduce` | vs CPU 逐元素/归约参考，相对误差 ≤ 2e-2 |
+| `stream_cast` | fp16→fp32 精确转换，相对误差 ≤ 1e-6 |
+| `peak_mma_f32` / `peak_mma_f16` / `peak_mma_bf16` | 累加器**显式清零**后与 CPU 复算的 A·B 比对（fp32 ≤ 1e-3 / fp16 ≤ 2e-2 / bf16 全局归一 ≤ 5e-2） |
+| `peak_f32` / `peak_f16` / `peak_bf16` | 按同样的 FMA 链在 CPU 复算后比对（fp32 ≤ 1e-4 / fp16 ≤ 2e-2 / bf16 ≤ 8e-2） |
+| `peak_i8` | 整型 ALU 峰值 vs CPU 整数复算，逐元素完全相等 |
 | 带宽三项 | 量级落在 5~5000 GB/s |
+
+完整判据以 [spec/10-methodology.md §7](../spec/10-methodology.md) 为准（本表与之同步）。
 
 阈值取「数值精度」和「实现错误」之间的空隙：相对误差 1e-6 是 float32 的正常水平，
 一旦计数错 4 倍，误差会变成 0.75 量级，不可能漏过。
@@ -50,14 +59,16 @@ v2.1 之前这三处会**假通过**，已修：
 
 ## 4. 冒烟测试（make test）
 
-`tests/smoke.sh` 在临时目录里跑一遍最小闭环，约 20 秒：
+`tests/smoke.sh` 在临时目录里跑一遍最小闭环，约 20~40 秒：
 
 1. 从零编译通过。
 2. `info --json` 字段完整、GPU 核心数 > 0。
-3. 小规模实测（GEMM 256³、带宽 32 MB）数值落在合理区间，`schema` 与 `compute` 结构正确。
+3. 小规模实测（GEMM 256³、带宽 32 MB、`--advanced --tests framework,compute,gemm,quant,lib,stream,bandwidth --shapes 256,512`）
+   数值落在合理区间，`schema`/`compute` 结构正确，`recommended` 单一推荐值存在；有 MLX 时 `framework_gemm`
+   含 fp16/q4 且 `prefill_source == framework_mlx`，无 MLX 时回退 MPS/微基准（`lib_gemm` q4/q8 存在）。
 4. `selfcheck` 全通过（含 `run` 内嵌的自检与 `selfcheck.passed == true`）。
-5. MCP 握手 + `tools/list` + `machine_info`。
-6. 报告生成且包含关键章节。
+5. MCP 握手 + `tools/list` + `machine_info` + `predict_model`；框架探针（有 MLX 才测，无则跳过不算失败）。
+6. 报告生成且包含关键章节（含「Weight-only 量化 GEMM」）。
 
 ## 5. 验收清单（改代码后逐条过）
 
@@ -74,6 +85,6 @@ v2.1 之前这三处会**假通过**，已修：
 - `host.thermal_state != nominal`：已降频，绝对值偏低。
 - `host.low_power_mode == "1"` 或 `host.power_source == "battery"`：频率/功耗受限。
 - `host.load_avg_1m` > 2.0：带宽可能偏低 10~20%，算力受影响较小。
-- 单次 `run`（未 `--repeat`）：取最优次数不足，M1 上 `--repeat 1` 比 `--repeat 10` 低约 4%。
+- v3.1 起默认 `./macgpu` 即 `--repeat 3`（× 15 采样合并取中位）；M1 上旧口径 `--repeat 1` 比 `--repeat 10` 低约 4% 的现象不再适用。
 - 与另一台机器比较：必须同为 Apple Silicon、同一 `--size-mb` / `--gemm-size` / `--repeat`，
   且按 **GPU 核数** 分组（同芯片有 binned 版本）。Intel Mac 的 Metal 后端差异过大，直接退出。

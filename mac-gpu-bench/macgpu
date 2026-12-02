@@ -25,9 +25,11 @@ else
 fi
 
 if [[ "$need_build" == "1" ]]; then
-  mkdir -p "$OUT"
+  mkdir -p "$OUT" "$OUT/mcache" "$OUT/ccache"
   echo "compiling (about 3-5s) ..." >&2
-  if ! swiftc -O -whole-module-optimization "${SRCS[@]}" -o "$BIN.tmp" 2>"$OUT/build.log"; then
+  if ! swiftc -O -whole-module-optimization \
+      -module-cache-path "$OUT/mcache" -Xcc -fmodules-cache-path="$OUT/ccache" \
+      "${SRCS[@]}" -o "$BIN.tmp" 2>"$OUT/build.log"; then
     echo "编译失败，日志见 $OUT/build.log" >&2
     tail -40 "$OUT/build.log" >&2
     exit 1

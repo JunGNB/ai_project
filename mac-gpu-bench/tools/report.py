@@ -37,12 +37,7 @@ SPEC = {
     "Apple M4 Max": {"cores": 40, "fp32_tflops": 17.2, "bandwidth_gbs": 410.0},
 }
 
-MODELS = {
-    "7B": {"name": "7B", "params": 7.0e9, "layers": 32, "kv_heads": 32, "head_dim": 128},
-    "13B": {"name": "13B", "params": 13.0e9, "layers": 40, "kv_heads": 40, "head_dim": 128},
-    "70B": {"name": "70B", "params": 70.0e9, "layers": 80, "kv_heads": 8, "head_dim": 128},
-}
-BYTES_PER_PARAM = {"fp32": 4.0, "fp16": 2.0, "int8": 1.0, "int4": 0.5}
+from roofline import MODELS, BYTES_PER_PARAM, hardware_bases, predict
 
 
 def find_latest():
@@ -125,11 +120,23 @@ def build(data, args):
                           "下表数值是峰值；跨设备比较请用 v2.1 重跑")
 
     compute = {(m["dtype"], m.get("path", "fma")): m for m in data["compute"]}
-    gemm = {m["dtype"]: m for m in data["gemm"]}
+    gemm_all = data.get("gemm") or []
+    gemm = {m["dtype"]: m for m in gemm_all}
+    quant_gemm = data.get("quant_gemm") or []
+    lib_gemm = data.get("lib_gemm") or []
+    stream = data.get("stream") or []
+    sustained = data.get("sustained") or []
+    framework_gemm = data.get("framework_gemm") or []
     bandwidth = {m["name"]: m for m in data["bandwidth"]}
+
+    def fw_rep(dtype, gs=64):
+        return next((m for m in framework_gemm
+                     if m["dtype"] == dtype and m.get("group_size") == gs),
+                    next((m for m in framework_gemm if m["dtype"] == dtype), None))
 
     fp32_mma, fp16_mma = compute.get(("fp32", "mma")), compute.get(("fp16", "mma"))
     fp32_fma, fp16_fma = compute.get(("fp32", "fma")), compute.get(("fp16", "fma"))
+    bf16_mma, bf16_fma = compute.get(("bf16", "mma")), compute.get(("bf16", "fma"))
     read_gbs = bandwidth.get("gpu_read") and stable(bandwidth["gpu_read"], "gbps")
     write_gbs = bandwidth.get("gpu_write") and stable(bandwidth["gpu_write"], "gbps")
     copy_gbs = bandwidth.get("gpu_copy") and stable(bandwidth["gpu_copy"], "gbps")
@@ -181,6 +188,25 @@ def build(data, args):
     # ---------------- 结论
     add("## 1. 结论速览 / Executive summary")
     add("")
+    rec = data.get("recommended")
+    if rec:
+        src_label = {"framework_mlx": "MLX/NAX 框架实测", "mps": "MPS 系统框架实测",
+                     "micro_simdgroup": "simdgroup_matrix 微基准"}.get(
+                         rec.get("prefill_source"), rec.get("prefill_source", ""))
+        add("> ### ★ 推荐你使用的数据（本机实测，跨 Mac 通用）")
+        add(f"> - **prefill 算力 = {fmt(rec['prefill_tflops'])} TFLOPS**"
+            f"（{rec.get('prefill_dtype', 'fp16')}，{src_label}）；"
+            f"× 效率 {args.eff * 100:.0f}% = {fmt(rec['prefill_tflops'] * args.eff)} TFLOPS")
+        q_src = "MLX/NAX 框架实测" if any(m["dtype"] == "q4" for m in framework_gemm) else "MPS weight-only 实测（反量化→fp16→NAX，默认即测）"
+        if rec.get("prefill_q4_tflops"):
+            add(f"> - **int4 量化模型 prefill（w4A16）= {fmt(rec['prefill_q4_tflops'])} TFLOPS**（{q_src}）")
+        if rec.get("prefill_q8_tflops"):
+            add(f"> - **int8 量化模型 prefill（w8A16）= {fmt(rec['prefill_q8_tflops'])} TFLOPS**（{q_src}）")
+        add(f"> - **decode 带宽 = {fmt(rec['decode_gbps'], 1)} GB/s**（GPU 读）"
+            f"→ decode TPS ≈ 读带宽 ÷ 每 token 字节")
+        add("> 回退链 framework(MLX)→MPS→微基准：任何 Mac（M1~M6、有无 MLX/MPS）都至少有一个可用值，"
+            "M1~M4 无 NAX 时三者收敛。下方为各种规范测试方法的完整数据，跨设备对比只用推荐值。")
+        add("")
     n = 1
     if fp32_mma and fp16_mma:
         ratio = stable(fp16_mma, "value") / stable(fp32_mma, "value")
@@ -218,70 +244,196 @@ def build(data, args):
     gemm_int = [m for k, m in gemm.items() if k in ("int8", "int4")]
     gemm_text = "、".join(f"{k.upper()} {fmt(stable(m, 'tflops'))} TOPS"
                           for k, m in gemm.items() if k in ("int8", "int4"))
-    add(f"{n}. **量化在 Mac 上不提算力，只省带宽**：Metal 没有 int8/int4 tensor 指令，"
-        + (f"{gemm_text}，只有 FP16 峰值的 "
-           + (lambda lo, hi: f"{lo:.0f}%" if abs(lo - hi) < 1 else f"{lo:.0f}%~{hi:.0f}%")(
-               min(stable(m, 'tflops') for m in gemm_int) / stable(fp16_mma, 'value') * 100,
-               max(stable(m, 'tflops') for m in gemm_int) / stable(fp16_mma, 'value') * 100)
-           + "（见第 3 节）；" if gemm_int and fp16_mma else "")
-        + "量化的价值全在 decode 的权重字节数。")
-    add("")
-    if fp16_mma and read_gbs:
+    q4rep = next((m for m in quant_gemm if m["dtype"] == "q4" and m.get("group_size") == 64),
+                 next((m for m in quant_gemm if m["dtype"] == "q4"), None))
+    quant_clause = ""
+    if q4rep and fp16_mma:
+        quant_clause = (f"量化推理走 weight-only 通路（int4/int8 权重 × fp16 激活，反量化喂矩阵指令）："
+                        f"手写 simdgroup Q4 内核 {fmt(stable(q4rep, 'tflops'))} TFLOPS（达 FP16 微基准峰值 "
+                        f"{stable(q4rep, 'tflops') / stable(fp16_mma, 'value') * 100:.0f}%，保守下界，见第 3b 节）；"
+                        f"M5/M6 上真实 w4A16 走 NAX，实测见第 3c 节 W4A16 MPS 量化（≈fp16 框架值，默认即测）；")
+    if gemm or quant_gemm:
+        add(f"{n}. **整型 ALU 没有快通路，但量化推理并不慢**：Metal 没有 int8/int4 tensor 指令，"
+            + (f"纯整数×整数的 ALU GEMM {gemm_text}，只有 FP16 峰值的 "
+               + (lambda lo, hi: f"{lo:.0f}%" if abs(lo - hi) < 1 else f"{lo:.0f}%~{hi:.0f}%")(
+                   min(stable(m, 'tflops') for m in gemm_int) / stable(fp16_mma, 'value') * 100,
+                   max(stable(m, 'tflops') for m in gemm_int) / stable(fp16_mma, 'value') * 100)
+               + "；" if gemm_int and fp16_mma else "")
+            + quant_clause
+            + "量化的主要价值在 decode 的权重字节数（prefill 与 FP16 相近，decode 明显受益）。")
+        add("")
+    if (fp16_mma or fw_rep("fp16", 0)) and read_gbs:
+        hb0 = hardware_bases(data)
         add("> **评估 prefill / decode 直接可用（推荐值，均取中位数）**：")
-        add(f"> prefill 算力 = **FP16 矩阵指令 {fmt(stable(fp16_mma, 'value'))} TFLOPS**"
-            f"（× 效率 {args.eff * 100:.0f}% = {fmt(stable(fp16_mma, 'value') * args.eff)} TFLOPS）；"
-            f"decode 带宽 = **GPU 读 {fmt(read_gbs, 1)} GB/s**（× {args.bw_eff * 100:.0f}% = "
-            f"{fmt(read_gbs * args.bw_eff, 1)} GB/s）。")
-        add("> 量化（INT8/INT4）**不提高算力**（GEMM 实测见第 3 节），只把 decode 的权重字节数"
-            "从 2 降到 1 / 0.5，所以 prefill 不变、decode 变快。第 5 节给出 7B/13B/70B 的具体数字。")
+        fw16 = fw_rep("fp16", 0)
+        fw4 = fw_rep("q4")
+        if fw16:
+            add(f"> ★ prefill 算力 = **框架/NAX 实测 {fmt(fw16['tflops_median'])} TFLOPS**（MLX fp16 稠密，真实推理通路；"
+                f"× 效率 {args.eff * 100:.0f}% = {fmt(fw16['tflops_median'] * args.eff)} TFLOPS）。"
+                + (f"★ int4 量化模型 prefill = **{fmt(fw4['tflops_median'])} TFLOPS**（MLX 实测 gs{fw4.get('group_size')}）。" if fw4 else "")
+                + f"decode 带宽 = **GPU 读 {fmt(read_gbs, 1)} GB/s**（× {args.bw_eff * 100:.0f}% = "
+                f"{fmt(read_gbs * args.bw_eff, 1)} GB/s）。"
+                + (f"simdgroup 微基准 {fmt(hb0['micro_tflops'])} TFLOPS 仅为手写内核保守下界。" if hb0.get('micro_tflops') else ""))
+        elif hb0["fw_macs"]:
+            src1 = {"mps": "MPS 库路径", "micro_simdgroup": "微基准矩阵峰值"}.get(hb0.get("fw_source"), "框架口径")
+            add(f"> prefill 算力 = **{src1} {fmt(hb0['fw_tflops'])} TFLOPS**（{hb0['fw_dtype']}，真实框架口径，"
+                f"× 效率 {args.eff * 100:.0f}% = {fmt(hb0['fw_tflops'] * args.eff)} TFLOPS）；"
+                f"simdgroup 微基准 {fmt(hb0['micro_tflops'])} TFLOPS 为保守下界。"
+                f"decode 带宽 = **GPU 读 {fmt(read_gbs, 1)} GB/s**（× {args.bw_eff * 100:.0f}% = "
+                f"{fmt(read_gbs * args.bw_eff, 1)} GB/s）。")
+        else:
+            add(f"> prefill 算力 = **FP16 矩阵指令 {fmt(stable(fp16_mma, 'value'))} TFLOPS**"
+                f"（× 效率 {args.eff * 100:.0f}% = {fmt(stable(fp16_mma, 'value') * args.eff)} TFLOPS）；"
+                f"decode 带宽 = **GPU 读 {fmt(read_gbs, 1)} GB/s**（× {args.bw_eff * 100:.0f}% = "
+                f"{fmt(read_gbs * args.bw_eff, 1)} GB/s）。")
+        add("> 量化推理走 weight-only 矩阵通路（第 3 节子表），prefill 与 FP16 相近（都反量化→fp16→矩阵）；"
+            "纯整数×整数的 ALU GEMM 才是慢路径。量化把 decode 的权重字节数"
+            "从 2 降到 1 / 0.5，所以 decode 明显变快。第 5 节给出 7B/13B/70B 的具体数字，"
+            "也可用 MCP `predict_model` 工具按你的模型参数量/量化/上下文直接算 prefill 与 decode tok/s。")
         add("")
 
     # ---------------- 算力
-    add("## 2. 算力峰值 / Compute peak by execution path")
-    add("")
-    add("| Path (English) | 精度 | 中位数 | 峰值 | 每秒乘加（中位数） | 说明 |" if has_median
-        else "| Path (English) | 精度 | 实测（峰值） | 每秒乘加 | 说明 |")
-    add("|---|---|---|---|---|---|")
-    for key in [("fp32", "mma"), ("fp16", "mma"), ("fp32", "fma"), ("int8", "alu"), ("fp16", "fma")]:
-        m = compute.get(key)
-        if not m:
-            continue
-        if has_median:
-            add(f"| {m.get('label_en', m['label'])} | {m['dtype'].upper()} | "
-                f"{fmt(stable(m, 'value'))} {m['unit']} | {fmt(peak(m, 'value'))} {m['unit']} | "
-                f"{fmt(stable(m, 'macs_per_sec') / 1e12)} TMAC/s | {m['method']} |")
-        else:
-            add(f"| {m.get('label_en', m['label'])} | {m['dtype'].upper()} | "
-                f"{fmt(m['value'])} {m['unit']} | {fmt(m['macs_per_sec'] / 1e12)} TMAC/s | {m['method']} |")
-    add("")
-    add("> 矩阵指令（`simdgroup_matrix`）是 Apple GPU 的 tensor 通路，也是唯一能逼近规格的写法；"
-        "普通 FMA 着色器受发射率限制只能到一半左右。两者是同一颗芯片上完全不同的执行通路。"
-        "「中位数」是 9 次采样的中位，「峰值」是最快一次；跨设备比较用中位数。")
+    if compute:
+        add("## 2. 算力峰值 / Compute peak by execution path")
+        add("")
+        add("| Path (English) | 精度 | 中位数 | 峰值 | 每秒乘加（中位数） | 说明 |" if has_median
+            else "| Path (English) | 精度 | 实测（峰值） | 每秒乘加 | 说明 |")
+        add("|---|---|---|---|---|---|")
+        for key in [("fp32", "mma"), ("fp16", "mma"), ("bf16", "mma"),
+                    ("fp32", "fma"), ("int8", "alu"), ("fp16", "fma"), ("bf16", "fma")]:
+            m = compute.get(key)
+            if not m:
+                continue
+            if has_median:
+                add(f"| {m.get('label_en', m['label'])} | {m['dtype'].upper()} | "
+                    f"{fmt(stable(m, 'value'))} {m['unit']} | {fmt(peak(m, 'value'))} {m['unit']} | "
+                    f"{fmt(stable(m, 'macs_per_sec') / 1e12)} TMAC/s | {m['method']} |")
+            else:
+                add(f"| {m.get('label_en', m['label'])} | {m['dtype'].upper()} | "
+                    f"{fmt(m['value'])} {m['unit']} | {fmt(m['macs_per_sec'] / 1e12)} TMAC/s | {m['method']} |")
+        add("")
+        add("> 矩阵指令（`simdgroup_matrix`）是 Apple GPU 的 tensor 通路，也是唯一能逼近规格的写法；"
+            "普通 FMA 着色器受发射率限制只能到一半左右。两者是同一颗芯片上完全不同的执行通路。"
+            "「中位数」是 9 次采样的中位，「峰值」是最快一次；跨设备比较用中位数。")
     add("")
 
     # ---------------- GEMM
-    if gemm:
-        size = next(iter(gemm.values()))["size"]
-        add(f"## 3. 实际矩阵乘 / Real GEMM (N={size}³)")
+    if gemm_all or quant_gemm or lib_gemm or framework_gemm:
+        add("## 3. 实际矩阵乘 / Real GEMM")
         add("")
-        add("| dtype | 实测（中位数） | 峰值 | vs FMA peak | 说明 |" if has_median
-            else "| dtype | 实测（峰值） | vs FMA peak | 说明 |")
-        add("|---|---|---|---|---|")
-        # GEMM 是普通 ALU 内核，天花板是 fma 峰值而不是矩阵指令峰值
-        int8_alu = compute.get(("int8", "alu"))
-        peaks = {"fp32": fp32_fma, "fp16": fp16_fma, "int8": int8_alu, "int4": None}
-        for k, m in gemm.items():
-            ref = peaks.get(k)
-            rel = f"{stable(m, 'tflops') / stable(ref, 'value') * 100:.0f}%" if ref else "—（无 ALU 参照）"
-            if has_median:
-                add(f"| {k.upper()} | {fmt(stable(m, 'tflops'))} {m.get('unit', 'TFLOPS')} | "
-                    f"{fmt(peak(m, 'tflops'))} {m.get('unit', 'TFLOPS')} | {rel} | {m['method']} |")
-            else:
-                add(f"| {k.upper()} | {fmt(m['tflops'])} {m.get('unit', 'TFLOPS')} | {rel} | {m['method']} |")
-        add("")
-        add("> 手写 GEMM：64×64 线程块 / 每线程 4×4 / 纯 ALU 通路。成熟实现（MLX、llama.cpp 的 Metal 后端）"
-            "用上 `simdgroup_matrix` 后 fp16 能到 2.0~2.4 TFLOPS，差距全在分块与矩阵指令。")
-        add("")
+        if gemm_all:
+            add("| dtype | N | 实测（中位数） | 峰值 | vs FMA peak | 说明 |" if has_median
+                else "| dtype | N | 实测（峰值） | vs FMA peak | 说明 |")
+            add("|---|---|---|---|---|---|")
+            # GEMM 是普通 ALU 内核，天花板是 fma 峰值而不是矩阵指令峰值
+            int8_alu = compute.get(("int8", "alu"))
+            peaks = {"fp32": fp32_fma, "fp16": fp16_fma, "bf16": bf16_fma,
+                     "int8": int8_alu, "int4": None}
+            order = {"fp32": 0, "fp16": 1, "bf16": 2, "int8": 3, "int4": 4}
+            for m in sorted(gemm_all, key=lambda x: (order.get(x["dtype"], 9), x["size"])):
+                k = m["dtype"]
+                ref = peaks.get(k)
+                rel = f"{stable(m, 'tflops') / stable(ref, 'value') * 100:.0f}%" if ref else "—（无 ALU 参照）"
+                if has_median:
+                    add(f"| {k.upper()} | {m['size']} | {fmt(stable(m, 'tflops'))} {m.get('unit', 'TFLOPS')} | "
+                        f"{fmt(peak(m, 'tflops'))} {m.get('unit', 'TFLOPS')} | {rel} | {m['method']} |")
+                else:
+                    add(f"| {k.upper()} | {m['size']} | {fmt(m['tflops'])} {m.get('unit', 'TFLOPS')} | {rel} | {m['method']} |")
+            add("")
+            add("> 手写 GEMM：64×64 线程块 / 每线程 4×4 / 纯 ALU 通路（整数×整数）。成熟实现（MLX、llama.cpp 的 Metal 后端）"
+                "用上 `simdgroup_matrix` 后 fp16 能到矩阵峰值的 85~95%，差距全在分块与矩阵指令。"
+                "INT8/INT4 这两行是整型 ALU 模拟路径，**不是**真实量化推理走的通路。"
+                "多形状（`--gemm-sizes`）时每个 dtype×N 一行，大 N 达成率通常更高。")
+            add("")
+        if quant_gemm:
+            add("### 3b. Weight-only 量化 GEMM（手写 simdgroup 内核，保守下界）/ int4·int8 weights × fp16 activations")
+            add("")
+            add("| dtype | group | 实测（中位数） | 峰值 | vs FP16 Matrix peak | 说明 |" if has_median
+                else "| dtype | group | 实测（峰值） | vs FP16 Matrix peak | 说明 |")
+            add("|---|---|---|---|---|---|")
+            for m in quant_gemm:
+                rel = (f"{stable(m, 'tflops') / stable(fp16_mma, 'value') * 100:.0f}%"
+                       if fp16_mma else "—")
+                if has_median:
+                    add(f"| {m['dtype'].upper()} | gs{m['group_size']} | "
+                        f"{fmt(stable(m, 'tflops'))} {m.get('unit', 'TFLOPS')} | "
+                        f"{fmt(peak(m, 'tflops'))} {m.get('unit', 'TFLOPS')} | {rel} | {m['method']} |")
+                else:
+                    add(f"| {m['dtype'].upper()} | gs{m['group_size']} | "
+                        f"{fmt(m['tflops'])} {m.get('unit', 'TFLOPS')} | {rel} | {m['method']} |")
+            add("")
+            add("> 这是**手写 simdgroup 量化内核**：权重 int4/int8，激活 fp16，kernel 内反量化"
+                "（`B = scale×q + bias`，沿 K 每 group_size 一组）喂 `simdgroup_matrix`。"
+                "计数按 fp16 矩阵 MAC（`2N³`），单位 TFLOPS=fp16 矩阵达成率，**不是 TOPS**；与整型 ALU GEMM 是两种负载。"
+                "**注意：它走 simdgroup 通路，碰不到 M5/M6 的 NAX，是保守下界**——真实 w4A16/w8A16 推理（MLX/oMLX）"
+                "反量化后走 NAX，速度≈fp16 框架值（见第 3c 节 W4A16/W8A16 MPS 实测或第 1 节★推荐），不要用本表数字预测 M5/M6 量化 prefill。"
+                "M1~M4 无 NAX 时本表才接近真实量化 prefill（达成率与 docs/records/51-mlx-crosscheck.md 的 78~83% 自洽）。")
+            add("")
+        if lib_gemm:
+            add("### 3c. 库路径 GEMM / MetalPerformanceShaders（系统框架，非手写内核）")
+            add("")
+            add("| dtype | group | N | 实测（中位数） | 峰值 | 相对达成率 | 说明 |" if has_median
+                else "| dtype | group | N | 实测（峰值） | 相对达成率 | 说明 |")
+            add("|---|---|---|---|---|---|---|")
+            mma_peaks = {"fp32": fp32_mma, "fp16": fp16_mma, "bf16": bf16_mma}
+            fp16_mps = next((m for m in lib_gemm if m["dtype"] == "fp16"), None)
+            dtype_label = {"q4": "Q4 (w4A16)", "q8": "Q8 (w8A16)"}
+            def lib_order(m):
+                order = {"fp32": 0, "fp16": 1, "q4": 2, "q8": 3}
+                return (order.get(m["dtype"], 9), m.get("group_size") or 0)
+            for m in sorted(lib_gemm, key=lib_order):
+                # q4/q8 与 fp16 MPS（同走 NAX）对照；fp32/fp16 与微基准矩阵峰值对照
+                if m["dtype"] in ("q4", "q8"):
+                    ref = fp16_mps or fp16_mma
+                    rel = f"{stable(m, 'tflops') / stable(ref, 'tflops' if fp16_mps else 'value') * 100:.0f}%" if ref else "—"
+                else:
+                    ref = mma_peaks.get(m["dtype"])
+                    rel = f"{stable(m, 'tflops') / stable(ref, 'value') * 100:.0f}%" if ref else "—"
+                grp = m.get("group_size") or "—"
+                label = dtype_label.get(m["dtype"], m["dtype"].upper())
+                if has_median:
+                    add(f"| {label} | {grp} | {m['size']} | {fmt(stable(m, 'tflops'))} {m.get('unit', 'TFLOPS')} | "
+                        f"{fmt(peak(m, 'tflops'))} {m.get('unit', 'TFLOPS')} | {rel} | {m['method']} |")
+                else:
+                    add(f"| {label} | {grp} | {m['size']} | {fmt(m['tflops'])} {m.get('unit', 'TFLOPS')} | {rel} | {m['method']} |")
+            add("")
+            add("> MPS 是系统框架（零第三方依赖），代表「真实框架的矩阵乘达成率」。**Q4/Q8 行是 weight-only 量化 GEMM 的库路径**："
+                "int4/int8 权重 kernel 内反量化→fp16→MPS（走 M5/M6 NAX），计时含反量化——这就是真实 w4A16/w8A16 prefill 的实测值，"
+                "**`--advanced` 的 lib 测试产出（无 MLX 时作默认回退）**。fp32/fp16 行填补指令峰值（第 2 节）与手写 GEMM 之间缺的一环；默认推荐见第 3d 节 MLX/NAX 实测。"
+                "「相对达成率」列参照不同：FP32/FP16 对照**同精度微基准矩阵峰值**（看 NAX 增益，故 FP16 可 >100%）；"
+                "Q4/Q8 对照 **FP16 MPS**（看量化相对 fp16 框架的达成率，反量化开销使其略 <100%）。"
+                "`MPSSupportsMTLDevice` 为假时本节不产出。")
+            boosted = [m for m in lib_gemm
+                       if mma_peaks.get(m["dtype"])
+                       and stable(m, "tflops") / stable(mma_peaks[m["dtype"]], "value") > 1.2]
+            if boosted:
+                names = "、".join(f"{m['dtype'].upper()}（{stable(m, 'tflops') / stable(mma_peaks[m['dtype']], 'value'):.1f}×）"
+                                  for m in boosted)
+                add(f"> **注意：MPS 明显超过 `simdgroup_matrix` 微基准峰值**（{names}）。这不是测量错误："
+                    "微基准峰值量的是 MSL `simdgroup_matrix` 这条传统矩阵通路，而 M5 起的 GPU 核内神经加速器"
+                    "只对框架（MPS/MLX/Core ML）暴露、不对裸 MSL 暴露，fp16/bf16 等低精度可走更快的神经通路"
+                    "（fp32 通常不受益，故 fp32 MPS 与微基准接近）。因此第 2 节的 fp16「峰值」是 simdgroup_matrix 上限，"
+                    "**不是这颗芯片 fp16 的硬件上限**；第 5 节 roofline 以微基准峰值为保守基数，实际框架 prefill 可更高。")
+            add("")
+        if framework_gemm:
+            add("### 3d. 框架/NAX 实测 GEMM / MLX（真实推理通路，★ 推荐据此）")
+            add("")
+            add("| dtype | group | N | 实测（中位数）★ | 峰值 | 说明 |")
+            add("|---|---|---|---|---|---|")
+            order = {"fp16": 0, "bf16": 1, "q4": 2, "q8": 3}
+            for m in sorted(framework_gemm, key=lambda x: (order.get(x["dtype"], 9), x.get("group_size", 0))):
+                gs = m.get("group_size", 0)
+                gs_text = str(gs) if gs else "—"
+                star = "★ " if m["dtype"] in ("fp16", "q4", "q8") and (gs in (0, 64)) else ""
+                add(f"| {m['dtype']} | {gs_text} | {m['size']} | {star}{fmt(m['tflops_median'])} {m.get('unit', 'TFLOPS')} | "
+                    f"{fmt(m['tflops'])} {m.get('unit', 'TFLOPS')} | {m.get('library', 'MLX')}/{m.get('path', 'nax')} |")
+            add("")
+            add("> 这是 `tools/framework_probe.py` 用 MLX 直接实测的**真实推理通路**（fp16/bf16 稠密 `mx.matmul` + "
+                "int4/int8 weight-only `mx.quantized_matmul`，走 M5/M6 的神经加速器 NAX），**默认即测**。"
+                "每类型一个数：跨形状（`--shapes`，默认 2048/4096/6144）取中位数。"
+                "**评估真实模型 prefill 用这一节的★值**，而不是 simdgroup 微基准或手写量化内核（`--advanced` 时见第 2/3b 节，两者都碰不到 NAX，偏保守）。"
+                "需要机器装有 MLX（pip mlx 或 oMLX 自带，探针自动探测）；无 MLX 时本节不产出、推荐自动回退 MPS/微基准并标注来源。")
+            add("")
 
     # ---------------- 带宽
     if read_gbs:
@@ -324,40 +476,88 @@ def build(data, args):
                 f"拷贝 {sat.get('copy_gain_pct', 0):+.1f}%，{verdict}。")
         add("")
 
+    # ---------------- 流式算子（带宽受限）
+    if stream:
+        add("### 4b. 流式算子 / Streaming elementwise（带宽受限，非 GEMM）")
+        add("")
+        add("| 算子 | 精度 | 中位数 | 峰值 | 每元素字节 | 对应推理操作 |" if has_median
+            else "| 算子 | 精度 | 实测（峰值） | 每元素字节 | 对应推理操作 |")
+        add("|---|---|---|---|---|---|")
+        op_info = {
+            "exp": ("exp", "softmax / 激活"),
+            "recip": ("1/x", "归一化 / 除法"),
+            "cast": ("fp16→fp32", "类型转换"),
+            "reduce": ("sum", "layernorm / 归约"),
+        }
+        for m in stream:
+            label, role = op_info.get(m["op"], (m["op"], "—"))
+            bpe = m.get("bytes_per_rep", 0) / max(m.get("elements", 1), 1)
+            if has_median:
+                add(f"| {label} | {m['dtype'].upper()} | {fmt(stable(m, 'gbps'), 1)} GB/s | "
+                    f"{fmt(peak(m, 'gbps'), 1)} GB/s | {bpe:.0f} B | {role} |")
+            else:
+                add(f"| {label} | {m['dtype'].upper()} | {fmt(m['gbps'], 1)} GB/s | {bpe:.0f} B | {role} |")
+        add("")
+        add("> 这些算子不计 OPS，只计有效字节吞吐（GB/s），给出非 GEMM 的 roofline 参照："
+            "softmax 的 exp、layernorm 的 reduce、激活与类型转换都是带宽受限，吞吐接近第 4 节的读/写带宽即正常。"
+            "缓冲区与带宽测试同口径（`--size-mb`），跨设备比较须一致。")
+        add("")
+
     # ---------------- roofline
-    peak_m = fp16_mma or fp32_mma   # 缺 fp16 时退回 fp32 峰值，避免整节消失
-    if peak_m and read_gbs:
+    hb = hardware_bases(data)
+    if (hb["micro_macs"] or hb["fw_macs"]) and hb["read_gbs"]:
         add("## 5. 模型 roofline / Prefill & decode upper bound")
         add("")
-        read_bw = read_gbs * args.bw_eff * 1e9   # 字节/秒
-        base = stable(peak_m, "macs_per_sec")
-        hand_eff = 0.4
-        show_hand = abs(args.eff - hand_eff) > 1e-9
-        head = "| 模型 | 精度 | 权重 | prefill tok/s @%.1f |" % args.eff
-        if show_hand:
-            head += " prefill @%.1f（手写） |" % hand_eff
-        add(head + " decode tok/s | 能否放进可用显存 |")
-        add("|---" * (6 + (1 if show_hand else 0)) + "|")
-        working_set_gb = (gpu.get("recommended_working_set_mb") or 12288) / 1024
+        read_bw = hb["read_gbs"] * args.bw_eff * 1e9   # 字节/秒
+        has_fw = hb["fw_macs"] is not None
+        if has_fw:
+            head = "| 模型 | 精度 | 权重 | prefill tok/s（框架/MPS） | prefill（simdgroup 保守） | decode tok/s | 能否放进可用显存 |"
+            add(head)
+            add("|---|---|---|---|---|---|---|")
+        else:
+            add("| 模型 | 精度 | 权重 | prefill tok/s（simdgroup） | decode tok/s | 能否放进可用显存 |")
+            add("|---|---|---|---|---|---|")
         for model in MODELS.values():
             for prec in ["fp16", "int8", "int4"]:
                 bpp = BYTES_PER_PARAM[prec]
                 weights_gb = model["params"] * bpp / 1e9
                 kv = 2 * model["layers"] * model["kv_heads"] * model["head_dim"] * 2
-                prefill = base * args.eff / model["params"]
-                cell = f"| {model['name']} | {prec.upper()} | {weights_gb:.1f} GB | {prefill:.1f} |"
-                if show_hand:
-                    cell += f" {base * hand_eff / model['params']:.1f} |"
+                p_micro = hb["micro_macs"] * args.eff / model["params"] if hb["micro_macs"] else None
                 decode = read_bw / (model["params"] * bpp + kv * args.ctx)
-                fits = "是" if weights_gb + 2 < working_set_gb else "否"
-                add(cell + f" {decode:.1f} | {fits} |")
+                fits = "是" if weights_gb + 2 < hb["working_set_gb"] else "否"
+                if has_fw:
+                    # 量化行用各自实测基数（W4A16/W8A16 MPS weight-only），与 recommend/predict_model 同口径
+                    pr = predict(data, model["params"] / 1e9, quant=prec, ctx=args.ctx,
+                                 layers=model["layers"], kv_heads=model["kv_heads"],
+                                 head_dim=model["head_dim"], eff=args.eff, bw_eff=args.bw_eff)
+                    p_fw = pr["prefill_fw"]
+                    add(f"| {model['name']} | {prec.upper()} | {weights_gb:.1f} GB | {fmt(p_fw)} | "
+                        f"{fmt(p_micro)} | {decode:.1f} | {fits} |")
+                else:
+                    add(f"| {model['name']} | {prec.upper()} | {weights_gb:.1f} GB | {fmt(p_micro)} | "
+                        f"{decode:.1f} | {fits} |")
         add("")
-        add(f"> prefill 按峰值 {fmt(stable(peak_m, 'value'))} {peak_m['unit']}（中位数）× 效率 "
-            f"{args.eff * 100:.0f}% 计；decode 按带宽 {fmt(read_bw / 1e9, 1)} GB/s × "
-            f"{args.bw_eff * 100:.0f}% 计；KV cache 按 {args.ctx} 上下文、FP16。"
-            "prefill 的实际达成率高度依赖 GEMM 写法（第 3 节），decode 在 MHA + 小 batch 下几乎只取决于带宽。")
+        if has_fw:
+            fw_src_label = {"framework_mlx": "MLX/NAX 框架实测", "mps": "MPS 库路径实测",
+                            "micro_simdgroup": "微基准矩阵峰值"}.get(hb.get("fw_source"), "框架口径")
+            quant_sec = "第 3d 节 MLX 实测" if hb.get("fw_source") == "framework_mlx" else "第 3c 节 W4A16/W8A16 MPS 实测"
+            add(f"> **prefill 双口径**：「框架/MPS」按 {fw_src_label} {fmt(hb['fw_tflops'])} TFLOPS"
+                f"（{hb['fw_dtype']}，中位数）× 效率 {args.eff * 100:.0f}% 计，代表真实推理框架（MLX/MPS/llama.cpp）"
+                f"可达的 prefill；**INT8/INT4 行用各自 W4A16/W8A16 weight-only 实测基数**（反量化→fp16→NAX，{quant_sec}），"
+                "与 FP16 行相近（都走 fp16 矩阵通路，逐跑有热/负载波动），与★推荐值、`predict_model` 同口径。"
+                f"「simdgroup 保守」按微基准矩阵峰值 {fmt(hb['micro_tflops'])} TFLOPS × 同效率计，"
+                "是仅用 MSL `simdgroup_matrix`（不走神经加速器）的下界。"
+                "**预测真实模型 prefill 用「框架/MPS」列**；自己写 Metal 内核且只用 simdgroup_matrix 时参考保守列。")
+            if hb.get("micro_tflops"):
+                add("> 本机框架/MPS 明显高于微基准峰值（M5 起 GPU 核内神经加速器只对框架暴露，fp16/bf16 走更快神经通路，"
+                    "fp32 不受益）。详见第 3c/3d 节与 docs/records/53-mps-neural-accelerator.md。")
+        else:
+            add(f"> prefill 按微基准矩阵峰值 {fmt(hb['micro_tflops'])} TFLOPS（中位数）× 效率 "
+                f"{args.eff * 100:.0f}% 计（本次无 MPS 库路径数据，缺框架口径）。")
+        add(f"> decode 按读带宽 {fmt(hb['read_gbs'], 1)} GB/s × 带宽利用率 {args.bw_eff * 100:.0f}% = {fmt(read_bw / 1e9, 1)} GB/s 计；"
+            f"KV cache 按 {args.ctx} 上下文、FP16。decode 在 MHA + 小 batch 下几乎只取决于带宽，"
+            "量化把每 token 权重字节从 2 降到 1 / 0.5，decode 明显受益。")
         add("> **效率别用错**：MLX / MPS / llama.cpp 这类成熟实现实测 0.78~0.83，手写内核 0.3~0.6。"
-            "旧版报告默认 0.4，会把手写实现和 MLX 混在一起、并低估 MLX 约 2 倍。"
             "**decode 公式在 GQA + 大 batch 下会转为算力受限，不能只看带宽。**"
             "（校核见 docs/records/51-mlx-crosscheck.md）")
         add("")
@@ -418,9 +618,38 @@ def build(data, args):
             f"{int8_alu['value'] / fp16_fma['value'] * 100:.0f}%；int8/int4 GEMM 又只有该 ALU 峰值的 "
             f"{gemm['int8']['tflops'] / int8_alu['value'] * 100:.0f}%——先把 char 转成 int32 再累加，"
             "转换与分块访存吃掉另一半。" if int8_alu and fp16_fma and gemm.get("int8") else "")
-        add(f"- **量化不加速**：{parts}，都只有 FP16 峰值的 "
-            f"{min(stable(gemm[k], 'tflops') for k in ('int8', 'int4') if k in gemm) / stable(fp16_mma, 'value') * 100:.0f}% 上下。"
-            "Mac 上量化的价值是省带宽，不是提算力——这也是为什么 decode 受益、prefill 不受益。")
+        add(f"- **整型 ALU 量化不加速**：纯整数×整数 GEMM {parts}，都只有 FP16 峰值的 "
+            f"{min(stable(gemm[k], 'tflops') for k in ('int8', 'int4') if k in gemm) / stable(fp16_mma, 'value') * 100:.0f}% 上下——"
+            "这是 ALU 模拟路径，不是推理通路。")
+    if quant_gemm and fp16_mma:
+        qparts = "、".join(f"{m['dtype'].upper()} gs{m['group_size']} {fmt(stable(m, 'tflops'))} TFLOPS"
+                           f"（{stable(m, 'tflops') / stable(fp16_mma, 'value') * 100:.0f}%）"
+                           for m in quant_gemm)
+        add(f"- **量化推理走 weight-only 矩阵通路**：手写 simdgroup 量化 GEMM（int 权重 × fp16 激活，反量化喂矩阵指令）"
+            f"{qparts}（保守下界，碰不到 NAX）。M5/M6 上真实 w4A16/w8A16 反量化后走 NAX，实测见第 3c 节 W4A16/W8A16 MPS 量化（≈fp16 框架值）；"
+            "M1~M4 无 NAX 时手写值才接近真实。量化主要省 decode 的权重字节数——别用整型 ALU GEMM 的数字预测量化模型速度。")
+    if lib_gemm:
+        fp16_mps = next((m for m in lib_gemm if m["dtype"] == "fp16"), None)
+        lparts = []
+        for dt in ["fp16", "fp32"]:
+            m = next((x for x in lib_gemm if x["dtype"] == dt), None)
+            if m and mma_peaks.get(dt):
+                lparts.append(f"{dt.upper()} {fmt(stable(m, 'tflops'))} TFLOPS（{stable(m, 'tflops') / stable(mma_peaks[dt], 'value') * 100:.0f}% 微基准矩阵峰值）")
+        for dt, lab in [("q4", "W4A16"), ("q8", "W8A16")]:
+            m = next((x for x in lib_gemm if x["dtype"] == dt and x.get("group_size") == 64), None) \
+                or next((x for x in lib_gemm if x["dtype"] == dt), None)
+            if m:
+                rel = f"（{stable(m, 'tflops') / stable(fp16_mps, 'tflops') * 100:.0f}% FP16 MPS）" if fp16_mps else ""
+                lparts.append(f"{lab} {fmt(stable(m, 'tflops'))} TFLOPS{rel}")
+        add(f"- **库路径达成率（MPS）**：{'、'.join(lparts)}。这是真实框架的矩阵乘水平，"
+            "prefill 效率系数应参照它（第 3c 节），而非手写内核；W4A16/W8A16 即默认实测的量化 prefill 推荐值。")
+    if sustained:
+        add("- **持续负载（sustained）**：")
+        for m in sustained:
+            add(f"  - {m['workload']}：峰值 {fmt(m['tflops_peak'])} / 持续 {fmt(m['tflops_sustained'])} / "
+                f"最低 {fmt(m['tflops_min'])} TFLOPS，drop {m['drop_pct']:.1f}%，"
+                f"热状态 {m['thermal_start']}→{m['thermal_end']}（{m['duration_s']:.0f}s，{m['batches']} 批）。")
+        add("  持续吞吐与短时峰值是不同口径：drop_pct 与热状态迁移反映降频/热节流，无风扇机型会更明显。")
     if read_gbs:
         add(f"- **带宽是 decode 的硬上限**：实测读 {fmt(read_gbs, 1)} GB/s。7B FP16 权重 14 GB → "
             f"理论 ≤{read_gbs / 14.0:.1f} tok/s；7B INT4 权重 3.5 GB → ≤{read_gbs / 3.5:.1f} tok/s（未计 KV）。")
@@ -442,7 +671,8 @@ def build(data, args):
         f"{stable(gemm['fp16'], 'tflops') / stable(fp16_fma, 'value') * 100:.0f}%（FP16），"
         "说明内核写法这一层的损失是实打实的。" if gemm.get('fp32') and fp32_fma and fp16_fma and gemm.get('fp16')
         else "- **峰值≠应用性能**：峰值内核无访存，实际应用会低于峰值。")
-    add("- **没测的部分**：Neural Engine、多进程并发、长时间满载的热降频（`--repeat` 只有几秒，不足以触发）。")
+    add("- **没测的部分**：Neural Engine、多进程并发、SSD/端到端 token/s。短时峰值（`--repeat` 只有几秒）"
+        "不足以触发热降频；持续负载与热节流请用 `--mode sustained --sustained-s N`（结果见第 7 节 sustained 子表）。")
     add("")
     add("---")
     add(f"*Generated by macgpu v{data['version']} · 重新生成：`make report`*")
