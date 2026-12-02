@@ -195,7 +195,7 @@ def check_stale():
 
 
 # 一行里带这些词，说明是在讲历史 / 讲「已不再是这个口径」，旧数字不算残留
-HISTORICAL_HINTS = ("v3.1 起", "v3.1 改为", "原 ", "旧版", "历史", "→", "不再", "而非", "曾", "v2.1")
+HISTORICAL_HINTS = ("v3.1 起", "v3.1 改为", "原 ", "旧版", "历史", "→", "不再", "而非", "不是", "曾", "v2.1")
 
 
 def _swift_default(pattern, src, cast=str):
